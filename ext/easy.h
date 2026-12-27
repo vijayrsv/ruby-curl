@@ -1,14 +1,25 @@
 #ifndef RUBY_CURL_EASY_H
 #define RUBY_CURL_EASY_H
 
-typedef struct {
+struct rb_curl_multi;
+
+typedef struct rb_curl_easy {
 	CURL *ch;
 	CURLM *cmh;       /* multi handle of our own that drives Easy#perform */
 	VALUE self;
 	VALUE multi;      /* the Curl::Multi this handle is attached to, or nil */
 	VALUE thread;     /* the thread running Easy#perform, or nil */
 	int cb_state;     /* rb_protect() state of a callback that failed in Easy#perform */
+	int in_transfer;  /* its multi has begun this handle's transfer and not seen the end of it */
 	long maxconnects; /* CURLOPT_MAXCONNECTS, which cmh has to be told about */
+
+	/*
+	 * The same attachment once more, without Ruby objects: the free functions
+	 * run when those may be gone, and still have to take the handle off its multi.
+	 */
+	struct rb_curl_multi *attached_to;
+	struct rb_curl_easy *attached_next;
+	struct rb_curl_easy *attached_prev;
 
 	ID write_function;
 	ID write_header_function;

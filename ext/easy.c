@@ -25,20 +25,15 @@ static VALUE rb_curl_easy_strerror(VALUE self, VALUE errornum) {
 }
 
 /* Copies an Array of Strings to a new curl_slist. An empty Array gives NULL, libcurl's empty list. */
-static struct curl_slist *rb_array_to_curl_slist(VALUE arr) {
+static struct curl_slist *rb_strings_to_curl_slist(VALUE strs) {
 	struct curl_slist *slist = NULL, *appended;
-	VALUE strs, str;
+	VALUE str;
 	long i;
 
-	if (TYPE(arr) != T_ARRAY)
-		rb_raise(rb_eTypeError, "Array is required.");
-
-	/* Converting an element can raise, so do all of it before anything is allocated. */
-	strs = rb_ary_new();
-	for (i = 0; i < RARRAY_LEN(arr); i++) {
-		str = RARRAY_AREF(arr, i);
+	/* A string can raise here (a NUL byte), so all of them are looked at before anything is allocated. */
+	for (i = 0; i < RARRAY_LEN(strs); i++) {
+		str = RARRAY_AREF(strs, i);
 		StringValueCStr(str);
-		rb_ary_push(strs, str);
 	}
 
 	for (i = 0; i < RARRAY_LEN(strs); i++) {
@@ -49,9 +44,26 @@ static struct curl_slist *rb_array_to_curl_slist(VALUE arr) {
 		}
 		slist = appended;
 	}
-	RB_GC_GUARD(strs);
 
 	return slist;
+}
+
+/* The elements of an Array as Strings. Converting them can run Ruby code (#to_str). */
+static VALUE rb_array_to_strings(VALUE arr) {
+	VALUE strs, str;
+	long i;
+
+	if (TYPE(arr) != T_ARRAY)
+		rb_raise(rb_eTypeError, "Array is required.");
+
+	strs = rb_ary_new();
+	for (i = 0; i < RARRAY_LEN(arr); i++) {
+		str = RARRAY_AREF(arr, i);
+		StringValue(str);
+		rb_ary_push(strs, str);
+	}
+
+	return strs;
 }
 
 static inline VALUE curl_slist_to_rb_array(struct curl_slist *slist) {
@@ -89,9 +101,11 @@ static void rb_curl_easy_free_lists(rb_curl_easy *rb_ch) {
 
 /* Ends the libcurl session. The GC calls this too, so it must not touch other Ruby objects. */
 static void rb_curl_easy_close(rb_curl_easy *rb_ch) {
+	/* libcurl wants a handle taken off its multi handle before it is cleaned up */
+	rb_curl_multi_unlink(rb_ch);
+
 	rb_curl_closing++;
 	if (rb_ch->ch) {
-		/* takes the handle off a multi handle it is still attached to */
 		curl_easy_cleanup(rb_ch->ch);
 		rb_ch->ch = NULL;
 	}
@@ -135,9 +149,47 @@ VALUE rb_curl_easy_busy_thread(rb_curl_easy *rb_ch) {
 	return rb_curl_multi_get(rb_ch->multi)->thread;
 }
 
-/* Lets Multi#info_read find the Ruby object of a libcurl handle. setopt keeps PRIVATE to itself. */
-static void rb_curl_easy_set_private(rb_curl_easy *rb_ch) {
+/*
+ * For the calls that change what a transfer works with. libcurl keeps using
+ * the body, the lists, the URL and the callbacks it was given until a transfer
+ * is over, so they have to stay as they are from its start to its end: not
+ * only another thread, a callback of the transfer is turned away as well, and
+ * so is anyone while a transfer that Multi#perform began is still unfinished.
+ */
+static void rb_curl_easy_check_changeable(rb_curl_easy *rb_ch) {
+	rb_curl_check_usable(rb_curl_easy_busy_thread(rb_ch), 1);
+	if (rb_ch->in_transfer)
+		rb_raise(rb_eRuntimeError, "can't be called while the transfer of the handle is under way");
+}
+
+/*
+ * Converting a value can run Ruby code (#to_int, #to_str), and that code can
+ * do anything: clean the handle up, or let another thread begin a transfer on
+ * it. So a value is converted first, the handle is looked at again here, and
+ * no Ruby code runs between this and the call into libcurl. For a handle that
+ * has been cleaned up this gives NULL, which libcurl answers with an error.
+ */
+static CURL *rb_curl_easy_handle_to_change(rb_curl_easy *rb_ch) {
+	rb_curl_easy_check_changeable(rb_ch);
+
+	return rb_ch->ch;
+}
+
+static size_t rb_curl_read_nothing(char *buffer, size_t size, size_t nmemb, void *userdata);
+
+/* What a libcurl session of ours starts with, and gets back from curl_easy_reset(). */
+static void rb_curl_easy_set_defaults(rb_curl_easy *rb_ch) {
+	/* lets Multi#info_read find the Ruby object of a libcurl handle; setopt keeps PRIVATE to itself */
 	curl_easy_setopt(rb_ch->ch, CURLOPT_PRIVATE, (void *)rb_ch);
+	curl_easy_setopt(rb_ch->ch, CURLOPT_READFUNCTION, rb_curl_read_nothing);
+#if LIBCURL_VERSION_NUM >= 0x075700 /* Available since 7.87.0 */
+	/*
+	 * libcurl calls are made with the GVL held. Without this, ending a transfer
+	 * that is still waiting for a name to resolve waits for the resolver too,
+	 * and every Ruby thread waits with it.
+	 */
+	curl_easy_setopt(rb_ch->ch, CURLOPT_QUICK_EXIT, 1L);
+#endif
 }
 
 /* Forgets what setopt has been told. The handle itself and what it is attached to stay. */
@@ -190,6 +242,10 @@ static VALUE rb_curl_write_body(VALUE ptr) {
 
 	cb->result = rb_curl_callback_call(cb, rb_str_new(cb->buffer, cb->size * cb->nmemb), "rb");
 
+	/* there is no way to unpause a transfer, so pausing one would hang it for good */
+	if (cb->result == CURL_WRITEFUNC_PAUSE)
+		cb->result = CURL_WRITEFUNC_ERROR;
+
 	return Qnil;
 }
 
@@ -200,7 +256,11 @@ static VALUE rb_curl_read_body(VALUE ptr) {
 
 	len = rb_curl_callback_call(cb, buf, "wb");
 
-	if (len != CURL_READFUNC_ABORT && len != CURL_READFUNC_PAUSE) {
+	/* there is no way to unpause a transfer, so pausing one would hang it for good */
+	if (len == CURL_READFUNC_PAUSE)
+		len = CURL_READFUNC_ABORT;
+
+	if (len != CURL_READFUNC_ABORT) {
 		if (len > room)
 			rb_raise(rb_eRangeError, "read callback returned %"PRIuSIZE" bytes, libcurl has room for %"PRIuSIZE, len, room);
 		if (len > (size_t)RSTRING_LEN(buf))
@@ -230,7 +290,7 @@ static int *rb_curl_easy_cb_state(rb_curl_easy *rb_ch) {
 static size_t rb_curl_callback_run(rb_curl_callback *cb, VALUE (*body)(VALUE), size_t abort) {
 	int *state;
 
-	if (rb_curl_closing)
+	if (rb_curl_closing || !cb->function)
 		return abort;
 
 	state = rb_curl_easy_cb_state(cb->rb_ch);
@@ -266,6 +326,15 @@ static size_t rb_curl_read(char *buffer, size_t size, size_t nmemb, void *userda
 }
 
 /*
+ * What an upload reads when no READFUNCTION is set: nothing. libcurl's own
+ * default reads the standard input of the process, which blocks with the GVL
+ * held and cannot be interrupted.
+ */
+static size_t rb_curl_read_nothing(char *buffer, size_t size, size_t nmemb, void *userdata) {
+	return 0;
+}
+
+/*
  * Points libcurl at the C callbacks above for the Ruby methods that are set,
  * and back at its defaults for the rest. The *DATA options only ever hold a
  * Ruby object: libcurl's default functions would take it for a FILE pointer.
@@ -276,7 +345,7 @@ static CURLcode rb_curl_easy_sync_callbacks(rb_curl_easy *rb_ch) {
 	int read = rb_ch->read_function != 0;
 	curl_write_callback write_cb = write ? rb_curl_write : NULL;
 	curl_write_callback header_cb = header ? rb_curl_write_header : NULL;
-	curl_read_callback read_cb = read ? rb_curl_read : NULL;
+	curl_read_callback read_cb = read ? rb_curl_read : rb_curl_read_nothing;
 	CURLcode c_err_code;
 
 	c_err_code = curl_easy_setopt(rb_ch->ch, CURLOPT_WRITEFUNCTION, write_cb);
@@ -289,7 +358,7 @@ static CURLcode rb_curl_easy_sync_callbacks(rb_curl_easy *rb_ch) {
 	if (c_err_code == CURLE_OK)
 		c_err_code = curl_easy_setopt(rb_ch->ch, CURLOPT_READFUNCTION, read_cb);
 	if (c_err_code == CURLE_OK)
-		c_err_code = curl_easy_setopt(rb_ch->ch, CURLOPT_READDATA, read ? (void *)rb_ch : (void *)stdin);
+		c_err_code = curl_easy_setopt(rb_ch->ch, CURLOPT_READDATA, read ? (void *)rb_ch : NULL);
 
 	return c_err_code;
 }
@@ -322,18 +391,36 @@ static void rb_curl_easy_set_callback(rb_curl_easy *rb_ch, long option, VALUE va
  * go once libcurl has taken the new one.
  */
 static CURLcode rb_curl_easy_set_slist(rb_curl_easy *rb_ch, long option, struct curl_slist **current, VALUE arr) {
-	struct curl_slist *slist = rb_array_to_curl_slist(arr);
+	VALUE strs = rb_array_to_strings(arr);
+	CURL *ch = rb_curl_easy_handle_to_change(rb_ch);
+	struct curl_slist *slist = rb_strings_to_curl_slist(strs);
 	CURLcode c_err_code;
 
-	c_err_code = curl_easy_setopt(rb_ch->ch, option, slist);
+	c_err_code = curl_easy_setopt(ch, option, slist);
 	if (c_err_code == CURLE_OK) {
 		curl_slist_free_all(*current);
 		*current = slist;
 	} else {
 		curl_slist_free_all(slist);
 	}
+	RB_GC_GUARD(strs);
 
 	return c_err_code;
+}
+
+/*
+ * curl_easy_reset() does not make libcurl forget a RESOLVE list that no
+ * transfer has read yet, so libcurl is told to before the lists are freed.
+ */
+static void rb_curl_easy_forget_lists(rb_curl_easy *rb_ch) {
+	curl_easy_setopt(rb_ch->ch, CURLOPT_HTTPHEADER, NULL);
+	curl_easy_setopt(rb_ch->ch, CURLOPT_HTTP200ALIASES, NULL);
+#if LIBCURL_VERSION_NUM >= 0x071503 /* Available since 7.21.3 */
+	curl_easy_setopt(rb_ch->ch, CURLOPT_RESOLVE, NULL);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x072500 /* Available since 7.37.0 */
+	curl_easy_setopt(rb_ch->ch, CURLOPT_PROXYHEADER, NULL);
+#endif
 }
 
 static VALUE rb_curl_create_certinfo(struct curl_certinfo *curl_certinfo_chain) {
@@ -356,19 +443,29 @@ static VALUE rb_curl_create_certinfo(struct curl_certinfo *curl_certinfo_chain) 
 static VALUE rb_curl_easy_initialize(int argc, VALUE *argv, VALUE self) {
 	VALUE url;
 	rb_curl_easy *rb_ch;
+	const char *c_url;
 
 	rb_scan_args(argc, argv, "01", &url);
 
+	/* first of all: this can run Ruby code */
+	c_url = NIL_P(url) ? NULL : StringValueCStr(url);
+
 	rb_ch = rb_curl_easy_get(self);
 
+	if (rb_ch->ch)
+		rb_raise(rb_eRuntimeError, "easy handle is already initialized");
+
+	/* after a cleanup this starts a new session, which knows nothing of the old one's options */
+	rb_curl_zero_state(rb_ch);
 	rb_ch->ch = curl_easy_init();
 	if (!rb_ch->ch) {
 		rb_raise(rb_eRuntimeError, "Failed to initialize easy handle");
 	}
-	rb_curl_easy_set_private(rb_ch);
+	rb_curl_easy_set_defaults(rb_ch);
 
-	if (url != Qnil)
-		curl_easy_setopt(rb_ch->ch, CURLOPT_URL, StringValueCStr(url));
+	if (c_url)
+		curl_easy_setopt(rb_ch->ch, CURLOPT_URL, c_url);
+	RB_GC_GUARD(url);
 
 	return self;
 }
@@ -490,8 +587,12 @@ static VALUE rb_curl_easy_setopt(VALUE self, VALUE opt, VALUE val) {
 	CURLcode c_err_code;
 	rb_curl_easy *rb_ch = rb_curl_easy_get(self);
 	long option = NUM2LONG(opt);
+	long l_val;
+	curl_off_t o_val;
+	const char *s_val;
+	CURL *ch;
 
-	rb_curl_check_usable(rb_curl_easy_busy_thread(rb_ch), 0);
+	rb_curl_easy_check_changeable(rb_ch);
 
 	if (!rb_ch->ch)
 		return LONG2NUM(CURLE_BAD_FUNCTION_ARGUMENT);
@@ -588,12 +689,17 @@ static VALUE rb_curl_easy_setopt(VALUE self, VALUE opt, VALUE val) {
 		case CURLOPT_REDIR_PROTOCOLS:
 		case CURLOPT_SOCKS5_GSSAPI_NEC:
 #endif
-			c_err_code = curl_easy_setopt(rb_ch->ch, option, NUM2LONG(val));
+#if LIBCURL_VERSION_NUM >= 0x075700 /* Available since 7.87.0 */
+		case CURLOPT_QUICK_EXIT:
+#endif
+			l_val = NUM2LONG(val);
+			c_err_code = curl_easy_setopt(rb_curl_easy_handle_to_change(rb_ch), option, l_val);
 			break;
 		case CURLOPT_MAXCONNECTS:
-			c_err_code = curl_easy_setopt(rb_ch->ch, option, NUM2LONG(val));
+			l_val = NUM2LONG(val);
+			c_err_code = curl_easy_setopt(rb_curl_easy_handle_to_change(rb_ch), option, l_val);
 			if (c_err_code == CURLE_OK)
-				rb_ch->maxconnects = NUM2LONG(val);
+				rb_ch->maxconnects = l_val;
 			break;
 		case CURLOPT_URL:
 #if LIBCURL_VERSION_NUM >= 0x071301 /* Available since 7.19.1 */
@@ -606,22 +712,25 @@ static VALUE rb_curl_easy_setopt(VALUE self, VALUE opt, VALUE val) {
 		case CURLOPT_CAINFO:
 		case CURLOPT_SSLCERTTYPE:
 		case CURLOPT_SSLKEYTYPE:
-			c_err_code = curl_easy_setopt(rb_ch->ch, option, StringValueCStr(val));
+			s_val = StringValueCStr(val);
+			c_err_code = curl_easy_setopt(rb_curl_easy_handle_to_change(rb_ch), option, s_val);
 			break;
 		case CURLOPT_POSTFIELDS:
 			/*
 			 * Unlike the other strings, libcurl does not copy this one unless
 			 * asked to, and the Ruby string may be long gone by perform.
 			 */
-			if (NIL_P(val)) {
-				c_err_code = curl_easy_setopt(rb_ch->ch, CURLOPT_POSTFIELDS, NULL);
-				if (c_err_code == CURLE_OK)
-					c_err_code = curl_easy_setopt(rb_ch->ch, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)-1);
-			} else {
+			if (!NIL_P(val))
 				StringValue(val);
-				c_err_code = curl_easy_setopt(rb_ch->ch, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)RSTRING_LEN(val));
+			ch = rb_curl_easy_handle_to_change(rb_ch);
+			if (NIL_P(val)) {
+				c_err_code = curl_easy_setopt(ch, CURLOPT_POSTFIELDS, NULL);
 				if (c_err_code == CURLE_OK)
-					c_err_code = curl_easy_setopt(rb_ch->ch, CURLOPT_COPYPOSTFIELDS, RSTRING_PTR(val));
+					c_err_code = curl_easy_setopt(ch, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)-1);
+			} else {
+				c_err_code = curl_easy_setopt(ch, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)RSTRING_LEN(val));
+				if (c_err_code == CURLE_OK)
+					c_err_code = curl_easy_setopt(ch, CURLOPT_COPYPOSTFIELDS, RSTRING_PTR(val));
 			}
 			break;
 		case CURLOPT_USERAGENT:
@@ -668,13 +777,21 @@ static VALUE rb_curl_easy_setopt(VALUE self, VALUE opt, VALUE val) {
 		case CURLOPT_SSLENGINE:
 		case CURLOPT_SSLKEY:
 		case CURLOPT_SSL_CIPHER_LIST:
-			c_err_code = curl_easy_setopt(rb_ch->ch, option, NIL_P(val) ? NULL : StringValueCStr(val));
+			s_val = NIL_P(val) ? NULL : StringValueCStr(val);
+			c_err_code = curl_easy_setopt(rb_curl_easy_handle_to_change(rb_ch), option, s_val);
 			break;
 		case CURLOPT_WRITEFUNCTION:
-		case CURLOPT_WRITEDATA:
 		case CURLOPT_HEADERFUNCTION:
-		case CURLOPT_HEADERDATA:
 		case CURLOPT_READFUNCTION:
+			/* a name is converted here, where that may still run Ruby code */
+			if (!NIL_P(val))
+				val = ID2SYM(rb_to_id(val));
+			rb_curl_easy_check_changeable(rb_ch);
+			rb_curl_easy_set_callback(rb_ch, option, val);
+			c_err_code = rb_curl_easy_sync_callbacks(rb_ch);
+			break;
+		case CURLOPT_WRITEDATA:
+		case CURLOPT_HEADERDATA:
 		case CURLOPT_READDATA:
 			rb_curl_easy_set_callback(rb_ch, option, val);
 			c_err_code = rb_curl_easy_sync_callbacks(rb_ch);
@@ -682,7 +799,8 @@ static VALUE rb_curl_easy_setopt(VALUE self, VALUE opt, VALUE val) {
 #if LIBCURL_VERSION_NUM >= 0x070f05 /* Available since 7.15.5 */
 		case CURLOPT_MAX_RECV_SPEED_LARGE:
 		case CURLOPT_MAX_SEND_SPEED_LARGE:
-			c_err_code = curl_easy_setopt(rb_ch->ch, option, (curl_off_t) NUM2LL(val));
+			o_val = (curl_off_t)NUM2LL(val);
+			c_err_code = curl_easy_setopt(rb_curl_easy_handle_to_change(rb_ch), option, o_val);
 			break;
 #endif
 		case CURLOPT_HTTP200ALIASES:
@@ -704,6 +822,8 @@ static VALUE rb_curl_easy_setopt(VALUE self, VALUE opt, VALUE val) {
 		default:
 			rb_raise(rb_eTypeError, "Unsupported option.");
 	}
+
+	RB_GC_GUARD(val);
 
 	return LONG2NUM(c_err_code);
 }
@@ -792,11 +912,12 @@ static VALUE rb_curl_easy_cleanup(VALUE self) {
 static VALUE rb_curl_easy_reset(VALUE self) {
 	rb_curl_easy *rb_ch = rb_curl_easy_get(self);
 
-	rb_curl_check_usable(rb_curl_easy_busy_thread(rb_ch), 1);
+	rb_curl_easy_check_changeable(rb_ch);
 
 	if (rb_ch->ch) {
+		rb_curl_easy_forget_lists(rb_ch);
 		curl_easy_reset(rb_ch->ch);
-		rb_curl_easy_set_private(rb_ch);
+		rb_curl_easy_set_defaults(rb_ch);
 	}
 
 	/* libcurl has let go of the lists and the callbacks, so they can go here as well */

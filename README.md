@@ -59,7 +59,7 @@ Curl::Easy.strerror(Curl::Error::OPERATION_TIMEDOUT)
 # => "Timeout was reached"
 ```
 
-A handle that is not cleaned up is closed when it is garbage collected. After `cleanup`, every call on it returns `Curl::Error::BAD_FUNCTION_ARGUMENT`.
+A handle that is not cleaned up is closed when it is garbage collected. Until then it keeps its connections and file descriptors open, and the garbage collector does not know how many of those there are, so call `cleanup` on handles that are done with. After `cleanup`, every call on a handle returns `Curl::Error::BAD_FUNCTION_ARGUMENT`.
 
 
 ## Callbacks
@@ -80,9 +80,11 @@ curl.setopt(Curl::Opt::WRITEDATA, body = +"")
 curl.perform
 ```
 
-A read callback writes at most `size * nmemb` bytes to the `StringIO` and returns how many it wrote; 0 ends the upload.
+A read callback writes at most `size * nmemb` bytes to the `StringIO` and returns how many it wrote; 0 ends the upload. Without a `READFUNCTION` an upload is empty: unlike the `curl` tool, the binding never reads the standard input of the process.
 
-An exception raised in a callback aborts the transfer and comes out of `perform`.
+An exception raised in a callback aborts the transfer and comes out of `perform`. In a multi, the transfers that have a callback due in the same step are aborted with it (their result is `Curl::Error::WRITE_ERROR` or `Curl::Error::ABORTED_BY_CALLBACK`); the others are where they were and go on with the next `perform`.
+
+A callback has to return: libcurl is in the middle of a call for as long as it runs. If it hands control to another fiber that never comes back (an `Enumerator` that is read with `next` and then dropped half way, say), the handle can't be used or closed any more, and its connection stays open until the process ends.
 
 
 ## Multi
@@ -120,9 +122,11 @@ multi.cleanup
 
 ## Threads
 
-`perform` lets other Ruby threads run while it waits for the network, and it can be interrupted (`Timeout`, `Thread#kill`, Ctrl-C).
+`perform` lets other Ruby threads run while it waits for the network, and it can be interrupted (`Timeout`, `Thread#kill`, Ctrl-C). With a libcurl older than 7.87.0, a transfer that is ended while a host name is still being looked up waits for that lookup, and the other threads wait with it.
 
-While a transfer is running, its handle belongs to the thread that called `perform`: other threads get a `ThreadError` from it. A callback may call `setopt` and `getinfo` on its handle, but not `perform`, `cleanup` or `reset`, and it may not add handles to or remove them from the multi that is running it; those raise a `RuntimeError`.
+While a transfer is running, its handle belongs to the thread that called `perform`: other threads get a `ThreadError` from it. A callback may call `getinfo` on its handle and `info_read` on the multi that is running it. Everything else raises a `RuntimeError` there: `setopt`, `perform`, `cleanup`, `reset`, and adding handles to or removing them from that multi.
+
+Options are set before a transfer and stay as they are until it is over, because libcurl keeps using the body, the lists and the callbacks it was given. A `Multi#perform` that an exception cut short (a `Timeout`, say) leaves its transfers half done for the next `perform` to go on with; until then `setopt` and `reset` raise a `RuntimeError` on those handles. `remove_handle` ends a handle's transfer and makes it changeable again.
 
 
 

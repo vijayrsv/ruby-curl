@@ -145,6 +145,54 @@ class TestMulti < Minitest::Test
     end
   end
 
+  def test_a_handle_stays_as_it_is_until_its_transfer_is_over
+    easy = attach('/stall')
+    assert_raises(Timeout::Error) { Timeout.timeout(0.2) { @multi.perform } }
+
+    # the transfer is still there, for the next perform to go on with
+    assert_raises(RuntimeError) { easy.setopt(Curl::Opt::POSTFIELDS, 'another body') }
+    assert_raises(RuntimeError) { easy.reset }
+    assert_equal [0, OK], easy.getinfo(Curl::Info::RESPONSE_CODE)
+
+    assert_equal OK, @multi.remove_handle(easy)
+    assert_equal OK, easy.setopt(Curl::Opt::URL, SERVER.url('/hello'))
+    assert_equal OK, @multi.add_handle(easy)
+    assert_equal OK, @multi.perform
+    assert_equal 'hello world', easy.body
+    assert_equal OK, easy.setopt(Curl::Opt::TIMEOUT, 5)
+  end
+
+  def test_a_callback_cannot_set_options_of_the_multi
+    attach.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { @multi.setopt(Curl::MOpt::MAXCONNECTS, 4) })
+    assert_raises(RuntimeError) { @multi.perform }
+  end
+
+  def test_a_multi_is_initialized_once
+    assert_raises(RuntimeError) { @multi.send(:initialize) }
+    easy = attach
+    assert_equal OK, @multi.perform
+    assert_equal 'hello world', easy.body
+  end
+
+  # libcurl wants the handles removed before a multi handle is cleaned up
+  def test_the_handles_of_a_cleaned_up_multi_are_on_their_own_again
+    handles = Array.new(4) { attach }
+    assert_equal OK, @multi.perform
+    assert_equal OK, @multi.cleanup
+
+    other = Curl::Multi.new
+    handles.each do |easy|
+      easy.body.clear
+      assert_equal OK, easy.perform
+      assert_equal 'hello world', easy.body
+      assert_equal OK, other.add_handle(easy)
+    end
+    assert_equal OK, other.perform
+  ensure
+    other&.cleanup
+    handles&.each(&:cleanup)
+  end
+
   def test_cleanup_lets_go_of_the_handles
     easy = attach
     assert_equal OK, @multi.cleanup

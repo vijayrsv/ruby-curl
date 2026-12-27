@@ -25,16 +25,72 @@ static void rb_curl_multi_mark(void *ptr) {
 	rb_gc_mark(rb_cmh->thread);
 }
 
+static void rb_curl_multi_link(rb_curl_multi *rb_cmh, rb_curl_easy *rb_ch) {
+	rb_ch->attached_to = rb_cmh;
+	rb_ch->attached_prev = NULL;
+	rb_ch->attached_next = rb_cmh->attached;
+	if (rb_cmh->attached)
+		rb_cmh->attached->attached_prev = rb_ch;
+	rb_cmh->attached = rb_ch;
+	rb_ch->in_transfer = 0;
+}
+
+/*
+ * Takes an easy handle off the multi handle it is attached to, which ends its
+ * transfer. The free functions call this too, so it works on the C structs
+ * alone: both are still there for as long as they are linked.
+ */
+CURLMcode rb_curl_multi_unlink(rb_curl_easy *rb_ch) {
+	rb_curl_multi *rb_cmh = rb_ch->attached_to;
+	CURLMcode cm_err_code = CURLM_OK;
+
+	if (!rb_cmh)
+		return CURLM_OK;
+
+	if (rb_cmh->cmh && rb_ch->ch) {
+		rb_curl_closing++;
+		cm_err_code = curl_multi_remove_handle(rb_cmh->cmh, rb_ch->ch);
+		rb_curl_closing--;
+	}
+
+	if (rb_ch->attached_prev)
+		rb_ch->attached_prev->attached_next = rb_ch->attached_next;
+	else
+		rb_cmh->attached = rb_ch->attached_next;
+	if (rb_ch->attached_next)
+		rb_ch->attached_next->attached_prev = rb_ch->attached_prev;
+	rb_ch->attached_to = NULL;
+	rb_ch->attached_next = NULL;
+	rb_ch->attached_prev = NULL;
+	rb_ch->in_transfer = 0;
+
+	return cm_err_code;
+}
+
+/*
+ * Ends the libcurl session. libcurl wants every easy handle removed before a
+ * multi handle is cleaned up, and some versions (8.2 to 8.9 at least) leave
+ * finished handles pointing at the freed multi handle when that is skipped.
+ */
+static CURLMcode rb_curl_multi_close(rb_curl_multi *rb_cmh) {
+	CURLMcode cm_err_code;
+
+	while (rb_cmh->attached)
+		rb_curl_multi_unlink(rb_cmh->attached);
+
+	rb_curl_closing++;
+	cm_err_code = curl_multi_cleanup(rb_cmh->cmh);
+	rb_curl_closing--;
+	rb_cmh->cmh = NULL;
+
+	return cm_err_code;
+}
+
 /* Called by the GC, so it must not touch other Ruby objects. */
 static void rb_curl_multi_free(void *ptr) {
 	rb_curl_multi *rb_cmh = ptr;
 
-	if (rb_cmh->cmh) {
-		rb_curl_closing++;
-		/* lets go of the easy handles that are still attached; they stay valid */
-		curl_multi_cleanup(rb_cmh->cmh);
-		rb_curl_closing--;
-	}
+	rb_curl_multi_close(rb_cmh);
 	xfree(rb_cmh);
 }
 
@@ -107,11 +163,7 @@ CURLMcode rb_curl_multi_wait(CURLM *cmh) {
 /* Takes an attached easy handle off its multi handle. */
 CURLMcode rb_curl_multi_detach(rb_curl_easy *rb_ch) {
 	rb_curl_multi *rb_cmh = rb_curl_multi_get(rb_ch->multi);
-	CURLMcode cm_err_code;
-
-	rb_curl_closing++;
-	cm_err_code = curl_multi_remove_handle(rb_cmh->cmh, rb_ch->ch);
-	rb_curl_closing--;
+	CURLMcode cm_err_code = rb_curl_multi_unlink(rb_ch);
 
 	rb_hash_delete(rb_cmh->handles, rb_ch->self);
 	rb_ch->multi = Qnil;
@@ -132,6 +184,7 @@ static VALUE rb_curl_multi_add_handle(VALUE self, VALUE easy) {
 		/* the easy handle has to stay alive for as long as it is attached */
 		rb_hash_aset(rb_cmh->handles, easy, Qtrue);
 		rb_ch->multi = self;
+		rb_curl_multi_link(rb_cmh, rb_ch);
 	}
 
 	return LONG2NUM(cm_err_code);
@@ -161,27 +214,15 @@ static VALUE rb_curl_multi_remove_handle(VALUE self, VALUE easy) {
 	return LONG2NUM(cm_err_code);
 }
 
-static int rb_curl_multi_forget_handle(VALUE easy, VALUE val, VALUE arg) {
-	rb_curl_easy_get(easy)->multi = Qnil;
-
-	return ST_CONTINUE;
-}
-
 static VALUE rb_curl_multi_cleanup(VALUE self) {
 	CURLMcode cm_err_code;
 	rb_curl_multi *rb_cmh = rb_curl_multi_get(self);
 
 	rb_curl_check_usable(rb_cmh->thread, 1);
 
-	rb_curl_closing++;
-	cm_err_code = curl_multi_cleanup(rb_cmh->cmh);
-	rb_curl_closing--;
-	rb_cmh->cmh = NULL;
-
-	if (!NIL_P(rb_cmh->handles)) {
-		rb_hash_foreach(rb_cmh->handles, rb_curl_multi_forget_handle, Qnil);
-		rb_hash_clear(rb_cmh->handles);
-	}
+	while (rb_cmh->attached)
+		rb_curl_multi_detach(rb_cmh->attached);
+	cm_err_code = rb_curl_multi_close(rb_cmh);
 
 	return LONG2NUM(cm_err_code);
 }
@@ -190,19 +231,35 @@ static VALUE rb_curl_multi_setopt(VALUE self, VALUE opt, VALUE val) {
 	CURLMcode cm_err_code;
 	rb_curl_multi *rb_cmh = rb_curl_multi_get(self);
 	long option = NUM2LONG(opt);
+	long l_val;
 
-	rb_curl_check_usable(rb_cmh->thread, 0);
+	rb_curl_check_usable(rb_cmh->thread, 1);
 
 	switch (option) {
 		case CURLMOPT_MAXCONNECTS:
 		case CURLMOPT_PIPELINING:
-			cm_err_code = curl_multi_setopt(rb_cmh->cmh, option, NUM2LONG(val));
+			/* the conversion can run Ruby code, so the handle is looked at again after it */
+			l_val = NUM2LONG(val);
+			rb_curl_check_usable(rb_cmh->thread, 1);
+			cm_err_code = curl_multi_setopt(rb_cmh->cmh, option, l_val);
 			break;
 		default:
 			rb_raise(rb_eTypeError, "Unsupported option.");
 	}
 
 	return LONG2NUM(cm_err_code);
+}
+
+/*
+ * From the first curl_multi_perform() on, libcurl is at work on every attached
+ * handle. It stays that way until they are all done: a perform that an
+ * exception cut short leaves the transfers where they were, to be continued.
+ */
+static void rb_curl_multi_set_in_transfer(rb_curl_multi *rb_cmh, int in_transfer) {
+	rb_curl_easy *rb_ch;
+
+	for (rb_ch = rb_cmh->attached; rb_ch; rb_ch = rb_ch->attached_next)
+		rb_ch->in_transfer = in_transfer;
 }
 
 static VALUE rb_curl_multi_perform_body(VALUE ptr) {
@@ -216,6 +273,9 @@ static VALUE rb_curl_multi_perform_body(VALUE ptr) {
 		if (cm_err_code == CURLM_OK && running_handles)
 			cm_err_code = rb_curl_multi_wait(rb_cmh->cmh);
 	} while (cm_err_code == CURLM_OK && running_handles);
+
+	if (cm_err_code == CURLM_OK)
+		rb_curl_multi_set_in_transfer(rb_cmh, 0);
 
 	return LONG2NUM(cm_err_code);
 }
@@ -236,6 +296,7 @@ static VALUE rb_curl_multi_perform(VALUE self) {
 
 	rb_cmh->thread = rb_thread_current();
 	rb_cmh->cb_state = 0;
+	rb_curl_multi_set_in_transfer(rb_cmh, 1);
 
 	return rb_ensure(rb_curl_multi_perform_body, (VALUE)rb_cmh, rb_curl_multi_perform_ensure, (VALUE)rb_cmh);
 }
@@ -289,12 +350,20 @@ static VALUE rb_curl_multi_allocate(VALUE klass) {
 static VALUE rb_curl_multi_initialize(int argc, VALUE *argv, VALUE self) {
 	rb_curl_multi *rb_cmh = rb_curl_multi_get(self);
 
+	VALUE handles;
+
+	if (rb_cmh->cmh || !NIL_P(rb_cmh->handles))
+		rb_raise(rb_eRuntimeError, "multi handle is already initialized");
+
+	handles = rb_funcall(rb_hash_new(), rb_intern("compare_by_identity"), 0);
+	Check_Type(handles, T_HASH);
+
 	rb_cmh->cmh = curl_multi_init();
 	if (!rb_cmh->cmh) {
 		rb_raise(rb_eRuntimeError, "Failed to initialize multi handle");
 	}
 
-	rb_cmh->handles = rb_funcall(rb_hash_new(), rb_intern("compare_by_identity"), 0);
+	rb_cmh->handles = handles;
 
 	return self;
 }

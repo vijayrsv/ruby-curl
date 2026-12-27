@@ -140,6 +140,70 @@ class TestEasy < Minitest::Test
 
     @easy.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { 0 })
     assert_equal Curl::Error::WRITE_ERROR, @easy.perform
+
+    # libcurl's "pause" is no count either: nothing could ever unpause the transfer
+    @easy.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { 0x10000001 })
+    assert_equal Curl::Error::WRITE_ERROR, Timeout.timeout(5) { @easy.perform }
+  end
+
+  def test_an_upload_without_a_read_callback_is_empty
+    keyboard = $stdin.dup
+    ours, theirs = IO.pipe
+    $stdin.reopen(ours) # libcurl's own default would wait for this pipe, and nothing could interrupt it
+
+    @easy.setopt(Curl::Opt::URL, SERVER.url('/echo'))
+    @easy.setopt(Curl::Opt::UPLOAD, 1)
+    assert_equal OK, @easy.perform
+    assert_equal '', @easy.body
+  ensure
+    $stdin.reopen(keyboard)
+    [keyboard, ours, theirs].each(&:close)
+  end
+
+  def test_reset_lets_go_of_a_resolve_list_nobody_has_used
+    @easy.setopt(Curl::Opt::RESOLVE, %w[a.invalid:80:127.0.0.1 b.invalid:80:127.0.0.1 c.invalid:80:127.0.0.1])
+    @easy.reset
+    @easy.collect
+    @easy.setopt(Curl::Opt::URL, SERVER.url('/hello'))
+    assert_equal OK, @easy.perform
+    assert_equal 'hello world', @easy.body
+  end
+
+  # #to_int and #to_str are Ruby code, and Ruby code can do anything to the handle
+  def test_a_value_may_clean_the_handle_up_while_it_is_converted
+    closed = Curl::Error::BAD_FUNCTION_ARGUMENT
+    {
+      Curl::Opt::TIMEOUT => :to_int, Curl::Opt::MAXCONNECTS => :to_int, Curl::Opt::MAX_RECV_SPEED_LARGE => :to_int,
+      Curl::Opt::URL => :to_str, Curl::Opt::USERAGENT => :to_str, Curl::Opt::POSTFIELDS => :to_str,
+      Curl::Opt::WRITEFUNCTION => :to_str
+    }.each do |option, conversion|
+      easy = Collector.new(SERVER.url('/hello'))
+      sly = Object.new
+      sly.define_singleton_method(conversion) do
+        easy.cleanup
+        conversion == :to_int ? 5 : 'on_body'
+      end
+      assert_equal closed, easy.setopt(option, sly), option.to_s
+    end
+
+    easy = Collector.new(SERVER.url('/hello'))
+    sly = Object.new
+    sly.define_singleton_method(:to_str) { easy.cleanup; 'X-Sly: 1' }
+    assert_equal closed, easy.setopt(Curl::Opt::HTTPHEADER, ['X-Plain: 1', sly])
+  end
+
+  def test_a_value_cannot_let_another_thread_in_while_it_is_converted
+    easy = @easy
+    easy.setopt(Curl::Opt::URL, SERVER.url('/slow/300'))
+    performer = nil
+    slow = Object.new
+    slow.define_singleton_method(:to_int) do
+      performer = Thread.new { easy.perform }
+      sleep 0.1
+      5
+    end
+    assert_raises(ThreadError) { easy.setopt(Curl::Opt::TIMEOUT, slow) }
+    assert_equal OK, performer.value
   end
 
   def test_a_callback_can_ask_the_handle_but_not_end_its_transfer
@@ -155,6 +219,32 @@ class TestEasy < Minitest::Test
       @easy.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { @easy.public_send(call) })
       assert_raises(RuntimeError, call.to_s) { @easy.perform }
     end
+  end
+
+  # libcurl goes on using the body, the lists and the callbacks it was given
+  # until the transfer is over, so none of them may be swapped in the middle of it.
+  def test_a_callback_cannot_change_the_options_of_its_transfer
+    changes = [
+      -> { @easy.setopt(Curl::Opt::POSTFIELDS, 'another body') },
+      -> { @easy.setopt(Curl::Opt::HTTPHEADER, ['X-Another: 1']) },
+      -> { @easy.setopt(Curl::Opt::WRITEFUNCTION, nil) },
+      -> { @easy.setopt(Curl::Opt::TIMEOUT, 1) }
+    ]
+    changes.each_with_index do |change, i|
+      @easy.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { change.call })
+      assert_raises(RuntimeError, i.to_s) { @easy.perform }
+    end
+
+    @easy.setopt(Curl::Opt::WRITEDATA, nil)
+    @easy.body.clear
+    assert_equal OK, @easy.perform
+    assert_equal 'hello world', @easy.body
+  end
+
+  def test_a_handle_is_initialized_once
+    assert_raises(RuntimeError) { @easy.send(:initialize, SERVER.url('/empty')) }
+    assert_equal OK, @easy.perform
+    assert_equal 'hello world', @easy.body
   end
 
   def test_a_callback_can_run_another_handle
