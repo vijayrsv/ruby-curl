@@ -168,6 +168,19 @@ class TestMulti < Minitest::Test
     refute_equal OK, @multi.add_handle(gone)
   end
 
+  def test_only_its_own_multi_lets_go_of_a_handle
+    easy = attach
+    other = Curl::Multi.new
+    refute_equal OK, other.remove_handle(easy)
+    assert_equal OK, @multi.perform
+    assert_equal 'hello world', easy.body
+
+    easy.cleanup
+    refute_equal OK, @multi.remove_handle(easy)
+    other.cleanup
+    refute_equal OK, other.remove_handle(Collector.new)
+  end
+
   def test_handles_nobody_cleans_up_are_left_to_the_gc
     10.times do
       multi = Curl::Multi.new

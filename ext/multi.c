@@ -145,10 +145,18 @@ static VALUE rb_curl_multi_remove_handle(VALUE self, VALUE easy) {
 	rb_curl_check_usable(rb_cmh->thread, 1);
 	rb_curl_check_usable(rb_curl_easy_busy_thread(rb_ch), 1);
 
+	/*
+	 * Only a handle of this multi goes to libcurl: older versions take a handle
+	 * out of whichever multi it is in. The rest get libcurl's answer of today.
+	 */
 	if (rb_ch->multi == self)
 		cm_err_code = rb_curl_multi_detach(rb_ch);
+	else if (!rb_cmh->cmh)
+		cm_err_code = CURLM_BAD_HANDLE;
+	else if (!rb_ch->ch || !NIL_P(rb_ch->multi))
+		cm_err_code = CURLM_BAD_EASY_HANDLE;
 	else
-		cm_err_code = curl_multi_remove_handle(rb_cmh->cmh, rb_ch->ch);
+		cm_err_code = CURLM_OK;
 
 	return LONG2NUM(cm_err_code);
 }
