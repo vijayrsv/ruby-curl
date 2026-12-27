@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    # Mondays: a new compiler, libcurl or Ruby on the runners shows up without a commit
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUN_TESTS: 'Dir["test/test_*.rb"].sort.each { |file| require "./#{file}" }'
+
+jobs:
+  test:
+    name: Ruby ${{ matrix.ruby }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    continue-on-error: ${{ matrix.ruby == 'head' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux on x86_64, Linux on arm64, macOS on Apple silicon
+        os: [ubuntu-latest, ubuntu-26.04-arm, macos-latest]
+        ruby: ['3.3', '3.4', '4.0', '4.1']
+        include:
+          - os: macos-26-intel
+            ruby: '4.1'
+          - os: ubuntu-latest
+            ruby: head
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the libcurl headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - name: Versions
+        run: |
+          ruby -v
+          cc --version | head -n 1
+          curl-config --version
+      - name: Build and test
+        run: bundle exec rake test
+
+  # The Ruby, compiler and libcurl that Ubuntu itself ships, which is what a
+  # plain "gem install" on a server gets. The build may not warn about anything.
+  distribution:
+    name: Ubuntu 26.04 packages, -Werror, valgrind
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Ruby, libcurl and valgrind from Ubuntu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ruby ruby-dev libcurl4-openssl-dev valgrind
+      - name: Versions
+        run: |
+          /usr/bin/ruby -v
+          cc --version | head -n 1
+          curl-config --version
+      - name: Build with warnings as errors
+        run: RUBY_CURL_WERROR=1 /usr/bin/rake compile
+      - name: Test
+        run: /usr/bin/rake test
+      - name: Test under valgrind
+        run: |
+          valgrind --error-exitcode=99 --undef-value-errors=no --leak-check=no --num-callers=20 \
+            /usr/bin/ruby -Iext -Ilib -Itest -e "$RUN_TESTS"
+
+  # libcurl as old as the README promises to work with, and the one RHEL 8 has.
+  # Both are older than curl_multi_poll, so this is also what tests the fallback.
+  old-libcurl:
+    name: libcurl ${{ matrix.libcurl }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        libcurl: ['7.28.0', '7.61.1']
+    env:
+      LIBCURL: ${{ matrix.libcurl }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Build libcurl ${{ matrix.libcurl }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsL -o curl.tar.gz "https://curl.se/download/curl-$LIBCURL.tar.gz" ||
+            curl -fsSL -o curl.tar.gz "https://curl.se/download/archeology/curl-$LIBCURL.tar.gz"
+          tar xzf curl.tar.gz
+          cd "curl-$LIBCURL"
+          # The tests only speak plain HTTP, and a libcurl this old does not build against today's
+          # TLS libraries. Nor does today's compiler take its configure script for C unless asked to.
+          ./configure CFLAGS="-O2 -std=gnu89" --prefix="$RUNNER_TEMP/libcurl" --disable-static --disable-manual \
+            --disable-ldap --disable-ldaps --without-ssl --without-zlib --without-brotli \
+            --without-libidn --without-libidn2 --without-libpsl --without-nghttp2 \
+            --without-librtmp --without-libssh2 --without-libmetalink > configure.log 2>&1 ||
+            { tail -n 60 configure.log; exit 1; }
+          make -j"$(nproc)" > make.log 2>&1 || { tail -n 60 make.log; exit 1; }
+          make install > install.log 2>&1 || { tail -n 60 install.log; exit 1; }
+      - name: Build and test against it
+        run: |
+          export PATH="$RUNNER_TEMP/libcurl/bin:$PATH" LD_LIBRARY_PATH="$RUNNER_TEMP/libcurl/lib"
+          curl-config --version
+          bundle exec rake compile
+          bundle exec ruby -Iext -Ilib -e 'require "ruby-curl"
+            puts Curl::LIBCURL_VERSION
+            exit Curl::LIBCURL_VERSION.start_with?("libcurl/#{ENV.fetch("LIBCURL")}")'
+          bundle exec rake test
+
+  # What a user gets: the packaged gem, installed, with nothing of this checkout on the load path.
+  gem:
+    name: The built gem installs and works
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the libcurl headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.1'
+      - name: Build and install the gem
+        run: |
+          gem build ruby-curl.gemspec
+          gem specification ./ruby-curl-*.gem files
+          gem install --no-document ./ruby-curl-*.gem
+      - name: Test the installed gem
+        run: ruby -Itest -e "$RUN_TESTS"

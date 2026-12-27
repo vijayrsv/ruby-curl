@@ -10,7 +10,7 @@ Ruby-curl aims to be a true libcurl binding for Ruby. Currently, ruby-curl offer
 # Requirements
 
 ```
-Ruby 2.7 or higher
+Ruby 3.3 or higher
 
 Libcurl 7.28.0 or higher
 ```
