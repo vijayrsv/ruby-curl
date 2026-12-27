@@ -19,7 +19,7 @@ static ID id_new, id_close;
 static VALUE rb_curl_easy_strerror(VALUE self, VALUE errornum) {
 	const char *error_str;
 
-	error_str = curl_easy_strerror(NUM2LONG(errornum));
+	error_str = curl_easy_strerror((CURLcode)NUM2INT(errornum));
 
 	return rb_str_new2(error_str);
 }

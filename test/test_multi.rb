@@ -1,6 +1,8 @@
 require_relative 'helper'
 
 class TestMulti < Minitest::Test
+  include ThreadChecks
+
   OK = 0
 
   def setup
@@ -245,17 +247,9 @@ class TestMulti < Minitest::Test
   end
 
   def test_other_threads_run_during_perform
-    attach('/slow/300')
-    ticks = 0
-    ticker = Thread.new do
-      loop do
-        ticks += 1
-        sleep 0.01
-      end
-    end
-    assert_equal OK, @multi.perform
-    ticker.kill
-    assert_operator ticks, :>, 10
+    attach('/slow/500')
+    ticks = ticks_during { assert_equal OK, @multi.perform }
+    assert_operator ticks, :>, 1
   end
 
   def test_perform_can_be_interrupted
@@ -268,7 +262,7 @@ class TestMulti < Minitest::Test
   def test_a_busy_multi_is_off_limits_to_other_threads
     easy = attach('/slow/500')
     performer = Thread.new { @multi.perform }
-    sleep 0.1
+    wait_until_busy { easy.getinfo(Curl::Info::RESPONSE_CODE) }
     assert_raises(ThreadError) { @multi.add_handle(Collector.new) }
     assert_raises(ThreadError) { @multi.setopt(Curl::MOpt::MAXCONNECTS, 4) }
     assert_raises(ThreadError) { @multi.info_read }

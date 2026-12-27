@@ -12,7 +12,7 @@ VALUE rb_cMulti;
 static VALUE rb_curl_multi_strerror(VALUE self, VALUE errornum) {
 	const char *error_str;
 
-	error_str = curl_multi_strerror(NUM2LONG(errornum));
+	error_str = curl_multi_strerror((CURLMcode)NUM2INT(errornum));
 
 	return rb_str_new2(error_str);
 }

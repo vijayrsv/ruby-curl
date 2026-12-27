@@ -1,6 +1,8 @@
 require_relative 'helper'
 
 class TestEasy < Minitest::Test
+  include ThreadChecks
+
   OK = Curl::Error::OK
   BAD_ARGUMENT = Curl::Error::BAD_FUNCTION_ARGUMENT
 
@@ -194,12 +196,13 @@ class TestEasy < Minitest::Test
 
   def test_a_value_cannot_let_another_thread_in_while_it_is_converted
     easy = @easy
-    easy.setopt(Curl::Opt::URL, SERVER.url('/slow/300'))
+    easy.setopt(Curl::Opt::URL, SERVER.url('/slow/500'))
     performer = nil
+    busy = -> { wait_until_busy { easy.getinfo(Curl::Info::RESPONSE_CODE) } }
     slow = Object.new
     slow.define_singleton_method(:to_int) do
       performer = Thread.new { easy.perform }
-      sleep 0.1
+      busy.call
       5
     end
     assert_raises(ThreadError) { easy.setopt(Curl::Opt::TIMEOUT, slow) }
@@ -358,16 +361,8 @@ class TestEasy < Minitest::Test
   end
 
   def test_other_threads_run_during_perform
-    ticks = 0
-    ticker = Thread.new do
-      loop do
-        ticks += 1
-        sleep 0.01
-      end
-    end
-    assert_equal OK, go('/slow/300')
-    ticker.kill
-    assert_operator ticks, :>, 10
+    ticks = ticks_during { assert_equal OK, go('/slow/500') }
+    assert_operator ticks, :>, 1
   end
 
   def test_perform_can_be_interrupted
@@ -381,7 +376,7 @@ class TestEasy < Minitest::Test
 
   def test_a_busy_handle_is_off_limits_to_other_threads
     performer = Thread.new { go('/slow/500') }
-    sleep 0.1
+    wait_until_busy { @easy.getinfo(Curl::Info::RESPONSE_CODE) }
     assert_raises(ThreadError) { @easy.getinfo(Curl::Info::RESPONSE_CODE) }
     assert_raises(ThreadError) { @easy.setopt(Curl::Opt::TIMEOUT, 1) }
     assert_raises(ThreadError) { @easy.cleanup }

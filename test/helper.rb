@@ -105,3 +105,37 @@ class Collector < Curl::Easy
     io.write(source.read(size * nmemb).to_s)
   end
 end
+
+# Checks on threads that hold on a slow or busy machine as well as on a fast one.
+module ThreadChecks
+  # How often another thread got to run while the block did, well inside of it.
+  # For a block that keeps the GVL to itself that is 0, whatever the machine.
+  def ticks_during
+    times = []
+    ticker = Thread.new do
+      loop do
+        times << Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        sleep 0.01
+      end
+    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+    finished = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    ticker.kill
+    ticker.join
+    times.count { |time| time > started + 0.05 && time < finished - 0.05 }
+  end
+
+  # Waits for a perform on another thread to have begun, however long that
+  # thread takes to get there: from then on the block's call is refused.
+  def wait_until_busy
+    Timeout.timeout(10) do
+      loop do
+        yield
+        sleep 0.005
+      end
+    end
+  rescue ThreadError
+    nil
+  end
+end
