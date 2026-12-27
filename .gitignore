@@ -1,0 +1,7 @@
+/ext/Makefile
+/ext/mkmf.log
+/ext/*.o
+/ext/*.so
+/ext/*.bundle
+/Gemfile.lock
+*.gem

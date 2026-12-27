@@ -1,0 +1,170 @@
+require_relative 'helper'
+
+class TestMulti < Minitest::Test
+  OK = 0
+
+  def setup
+    @multi = Curl::Multi.new
+  end
+
+  def teardown
+    @multi.cleanup
+  end
+
+  def attach(path = '/hello')
+    easy = Collector.new(SERVER.url(path))
+    assert_equal OK, @multi.add_handle(easy)
+    easy
+  end
+
+  def attach_without_keeping(count, bodies)
+    count.times do
+      attach.setopt(Curl::Opt::WRITEDATA, lambda { |chunk|
+        bodies << chunk
+        chunk.bytesize
+      })
+    end
+  end
+
+  def test_perform_runs_every_transfer
+    handles = Array.new(5) { attach }
+    assert_equal OK, @multi.perform
+    handles.each do |easy|
+      assert_equal 'hello world', easy.body
+      assert_equal [200, OK], easy.getinfo(Curl::Info::RESPONSE_CODE)
+      assert_equal OK, @multi.remove_handle(easy)
+      easy.cleanup
+    end
+  end
+
+  def test_perform_with_nothing_attached
+    assert_equal OK, @multi.perform
+  end
+
+  def test_attached_handles_are_kept_alive
+    bodies = []
+    attach_without_keeping(5, bodies)
+    GC.start
+    assert_equal OK, @multi.perform
+    assert_equal ['hello world'] * 5, bodies
+  end
+
+  def test_a_handle_is_attached_to_one_multi_at_a_time
+    easy = attach
+    refute_equal OK, @multi.add_handle(easy)
+    assert_equal Curl::Error::FAILED_INIT, easy.perform
+
+    assert_equal OK, @multi.remove_handle(easy)
+    assert_equal OK, @multi.remove_handle(easy)
+    assert_equal OK, easy.perform
+    assert_equal 'hello world', easy.body
+  ensure
+    easy.cleanup
+  end
+
+  def test_only_easy_handles_can_be_attached
+    assert_raises(TypeError) { @multi.add_handle(Object.new) }
+    assert_raises(TypeError) { @multi.add_handle(nil) }
+    assert_raises(TypeError) { @multi.remove_handle(@multi) }
+  end
+
+  def test_an_exception_in_a_callback_comes_out_of_perform
+    attach('/slow/100')
+    attach.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { raise ArgumentError, 'boom' })
+    error = assert_raises(ArgumentError) { @multi.perform }
+    assert_equal 'boom', error.message
+
+    assert_equal OK, @multi.perform
+  end
+
+  def test_the_set_of_handles_cannot_change_from_a_callback
+    easy = attach
+    %i[remove_handle add_handle].each do |call|
+      easy.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { @multi.public_send(call, easy) })
+      assert_raises(RuntimeError, call.to_s) { @multi.perform }
+      assert_equal OK, @multi.remove_handle(easy)
+      assert_equal OK, @multi.add_handle(easy)
+    end
+    %i[perform cleanup].each do |call|
+      easy.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { @multi.public_send(call) })
+      assert_raises(RuntimeError, call.to_s) { @multi.perform }
+      assert_equal OK, @multi.remove_handle(easy)
+      assert_equal OK, @multi.add_handle(easy)
+    end
+  end
+
+  def test_cleanup_lets_go_of_the_handles
+    easy = attach
+    assert_equal OK, @multi.cleanup
+    refute_equal OK, @multi.cleanup
+    refute_equal OK, @multi.add_handle(easy)
+    refute_equal OK, @multi.perform
+
+    assert_equal OK, easy.perform
+    assert_equal 'hello world', easy.body
+  ensure
+    easy.cleanup
+  end
+
+  def test_cleaning_up_an_attached_handle_detaches_it
+    gone = attach
+    stays = attach
+    gone.cleanup
+    assert_equal OK, @multi.perform
+    assert_equal '', gone.body
+    assert_equal 'hello world', stays.body
+    refute_equal OK, @multi.add_handle(gone)
+  end
+
+  def test_handles_nobody_cleans_up_are_left_to_the_gc
+    10.times do
+      multi = Curl::Multi.new
+      3.times { multi.add_handle(Collector.new(SERVER.url('/hello'))) }
+      assert_equal OK, multi.perform
+    end
+    GC.start
+    refute_equal OK, Curl::Multi.allocate.perform
+  end
+
+  def test_setopt
+    assert_equal OK, @multi.setopt(Curl::MOpt::MAXCONNECTS, 4)
+    assert_raises(TypeError) { @multi.setopt(0, 1) }
+  end
+
+  def test_other_threads_run_during_perform
+    attach('/slow/300')
+    ticks = 0
+    ticker = Thread.new do
+      loop do
+        ticks += 1
+        sleep 0.01
+      end
+    end
+    assert_equal OK, @multi.perform
+    ticker.kill
+    assert_operator ticks, :>, 10
+  end
+
+  def test_perform_can_be_interrupted
+    attach('/stall')
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(Timeout::Error) { Timeout.timeout(0.2) { @multi.perform } }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2
+  end
+
+  def test_a_busy_multi_is_off_limits_to_other_threads
+    easy = attach('/slow/500')
+    performer = Thread.new { @multi.perform }
+    sleep 0.1
+    assert_raises(ThreadError) { @multi.add_handle(Collector.new) }
+    assert_raises(ThreadError) { @multi.setopt(Curl::MOpt::MAXCONNECTS, 4) }
+    assert_raises(ThreadError) { easy.getinfo(Curl::Info::RESPONSE_CODE) }
+    assert_raises(ThreadError) { easy.cleanup }
+    assert_equal OK, performer.value
+    assert_equal 'slow', easy.body
+  end
+
+  def test_strerror
+    assert_equal 'No error', Curl::Multi.strerror(OK)
+  end
+end

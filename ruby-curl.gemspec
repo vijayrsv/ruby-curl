@@ -6,7 +6,7 @@ require "ruby-curl/version"
 Gem::Specification.new do |spec|
   spec.name        = 'ruby-curl'
   spec.version     = Curl::VERSION 
-  spec.summary     = %q{}
+  spec.summary     = %q{Ruby binding for libcurl's easy and multi interfaces.}
   spec.description = %q{True Ruby binding for cURL.}
   spec.authors     = ["Vijayakumar Ramachandran", "Shivam Singh"]
   spec.email       = ["vijayrepomailzbox@gmail.com", "singhshivam.172@gmail.com"]
@@ -31,8 +31,8 @@ Gem::Specification.new do |spec|
 	spec.extensions    = %w[ext/extconf.rb]
   spec.require_paths = ["lib"]
 
-  spec.add_development_dependency "bundler", "~> 1.15"
-  spec.add_development_dependency "rake", "~> 10.0"
+  spec.add_development_dependency "rake", "~> 13.0"
+  spec.add_development_dependency "minitest", ">= 5.0", "< 7"
 
   spec.add_dependency "stringio", "~> 3.0", ">= 3.0.8"
 

@@ -1,17 +1,18 @@
 #ifndef RUBY_CURL_EASY_H
 #define RUBY_CURL_EASY_H
 
-#include <ruby.h>
-#include <curl/curl.h>
-#include <curl/easy.h>
-
 typedef struct {
 	CURL *ch;
+	CURLM *cmh;       /* multi handle of our own that drives Easy#perform */
 	VALUE self;
+	VALUE multi;      /* the Curl::Multi this handle is attached to, or nil */
+	VALUE thread;     /* the thread running Easy#perform, or nil */
+	int cb_state;     /* rb_protect() state of a callback that failed in Easy#perform */
+	long maxconnects; /* CURLOPT_MAXCONNECTS, which cmh has to be told about */
 
-	char *write_function;
-	char *write_header_function;
-	char *read_function;
+	ID write_function;
+	ID write_header_function;
+	ID read_function;
 
 	VALUE write_data;
 	VALUE write_header_data;
@@ -25,6 +26,9 @@ typedef struct {
 
 extern VALUE rb_cEasy;
 
-extern void Init_easy();
+rb_curl_easy *rb_curl_easy_get(VALUE easy);
+VALUE rb_curl_easy_busy_thread(rb_curl_easy *rb_ch);
+
+void Init_easy(void);
 
 #endif
