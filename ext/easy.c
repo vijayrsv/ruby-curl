@@ -135,6 +135,11 @@ VALUE rb_curl_easy_busy_thread(rb_curl_easy *rb_ch) {
 	return rb_curl_multi_get(rb_ch->multi)->thread;
 }
 
+/* Lets Multi#info_read find the Ruby object of a libcurl handle. setopt keeps PRIVATE to itself. */
+static void rb_curl_easy_set_private(rb_curl_easy *rb_ch) {
+	curl_easy_setopt(rb_ch->ch, CURLOPT_PRIVATE, (void *)rb_ch);
+}
+
 /* Forgets what setopt has been told. The handle itself and what it is attached to stay. */
 static void rb_curl_zero_state(rb_curl_easy *rb_ch) {
 	rb_ch->write_function = 0;
@@ -360,6 +365,7 @@ static VALUE rb_curl_easy_initialize(int argc, VALUE *argv, VALUE self) {
 	if (!rb_ch->ch) {
 		rb_raise(rb_eRuntimeError, "Failed to initialize easy handle");
 	}
+	rb_curl_easy_set_private(rb_ch);
 
 	if (url != Qnil)
 		curl_easy_setopt(rb_ch->ch, CURLOPT_URL, StringValueCStr(url));
@@ -787,8 +793,10 @@ static VALUE rb_curl_easy_reset(VALUE self) {
 
 	rb_curl_check_usable(rb_curl_easy_busy_thread(rb_ch), 1);
 
-	if (rb_ch->ch)
+	if (rb_ch->ch) {
 		curl_easy_reset(rb_ch->ch);
+		rb_curl_easy_set_private(rb_ch);
+	}
 
 	/* libcurl has let go of the lists and the callbacks, so they can go here as well */
 	rb_curl_easy_free_lists(rb_ch);

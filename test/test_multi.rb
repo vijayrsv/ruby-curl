@@ -39,6 +39,58 @@ class TestMulti < Minitest::Test
 
   def test_perform_with_nothing_attached
     assert_equal OK, @multi.perform
+    assert_nil @multi.info_read
+  end
+
+  def test_info_read_tells_how_each_transfer_went
+    good = Array.new(3) { attach }
+    bad = attach
+    bad.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { 0 })
+    assert_nil @multi.info_read
+
+    assert_equal OK, @multi.perform
+    results = {}
+    left = []
+    while (message = @multi.info_read)
+      msg, easy, result, msgs_in_queue = message
+      assert_equal Curl::Msg::DONE, msg
+      results[easy] = result
+      left << msgs_in_queue
+    end
+
+    assert_equal [3, 2, 1, 0], left
+    assert_equal 4, results.size
+    good.each { |easy| assert_equal Curl::Error::OK, results.fetch(easy) }
+    assert_equal Curl::Error::WRITE_ERROR, results.fetch(bad)
+    assert_nil @multi.info_read
+  end
+
+  def test_info_read_knows_a_handle_that_was_reset
+    easy = attach
+    assert_equal OK, @multi.perform
+    assert_same easy, @multi.info_read[1]
+
+    assert_equal OK, @multi.remove_handle(easy)
+    easy.reset
+    easy.setopt(Curl::Opt::URL, SERVER.url('/hello'))
+    easy.collect
+    assert_equal OK, @multi.add_handle(easy)
+    assert_equal OK, @multi.perform
+    assert_equal [Curl::Msg::DONE, easy, Curl::Error::OK, 0], @multi.info_read
+  end
+
+  def test_info_read_has_nothing_for_a_handle_that_is_gone
+    removed = attach
+    cleaned = attach
+    assert_equal OK, @multi.perform
+    assert_equal OK, @multi.remove_handle(removed)
+    cleaned.cleanup
+    assert_nil @multi.info_read
+
+    attach
+    assert_equal OK, @multi.perform
+    @multi.cleanup
+    assert_nil @multi.info_read
   end
 
   def test_attached_handles_are_kept_alive
@@ -158,6 +210,7 @@ class TestMulti < Minitest::Test
     sleep 0.1
     assert_raises(ThreadError) { @multi.add_handle(Collector.new) }
     assert_raises(ThreadError) { @multi.setopt(Curl::MOpt::MAXCONNECTS, 4) }
+    assert_raises(ThreadError) { @multi.info_read }
     assert_raises(ThreadError) { easy.getinfo(Curl::Info::RESPONSE_CODE) }
     assert_raises(ThreadError) { easy.cleanup }
     assert_equal OK, performer.value

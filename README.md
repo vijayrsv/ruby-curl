@@ -101,14 +101,21 @@ end
 multi.perform # returns once every transfer is done
 # => 0 # CURLM_OK
 
+while (message = multi.info_read)
+  msg, curl, result, msgs_in_queue = message
+  # msg is Curl::Msg::DONE, result the CURLcode of curl's transfer
+  curl.getinfo(Curl::Info::RESPONSE_CODE) if result == Curl::Error::OK
+end
+
 handles.each do |curl|
-  curl.getinfo(Curl::Info::RESPONSE_CODE)
   multi.remove_handle(curl)
   curl.cleanup
 end
 
 multi.cleanup
 ```
+
+`perform` only tells how the multi handle itself fared. How each transfer went is in the messages that `info_read` hands out one at a time, as `[msg, easy, result, msgs_in_queue]`, until it returns `nil`. Removing a handle drops its message.
 
 
 ## Threads

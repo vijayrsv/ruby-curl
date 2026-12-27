@@ -232,6 +232,40 @@ static VALUE rb_curl_multi_perform(VALUE self) {
 	return rb_ensure(rb_curl_multi_perform_body, (VALUE)rb_cmh, rb_curl_multi_perform_ensure, (VALUE)rb_cmh);
 }
 
+/*
+ * Reads the next message off the multi handle's queue: nil when there is none,
+ * else [msg, easy, result, msgs_in_queue]. Curl::Msg::DONE is the only msg
+ * libcurl has, and comes with the CURLcode of the easy handle's transfer.
+ */
+static VALUE rb_curl_multi_info_read(VALUE self) {
+	rb_curl_multi *rb_cmh = rb_curl_multi_get(self);
+	CURLMsg *curl_msg;
+	CURLMSG msg;
+	CURLcode result;
+	char *private_data = NULL;
+	int msgs_in_queue = 0;
+	VALUE ret_val;
+
+	rb_curl_check_usable(rb_cmh->thread, 0);
+
+	curl_msg = curl_multi_info_read(rb_cmh->cmh, &msgs_in_queue);
+	if (!curl_msg)
+		return Qnil;
+
+	/* libcurl only keeps the message until the next call on the multi handle */
+	msg = curl_msg->msg;
+	result = curl_msg->data.result;
+	curl_easy_getinfo(curl_msg->easy_handle, CURLINFO_PRIVATE, &private_data);
+
+	ret_val = rb_ary_new();
+	rb_ary_push(ret_val, LONG2NUM(msg));
+	rb_ary_push(ret_val, private_data ? ((rb_curl_easy *)private_data)->self : Qnil);
+	rb_ary_push(ret_val, LONG2NUM(result));
+	rb_ary_push(ret_val, INT2NUM(msgs_in_queue));
+
+	return ret_val;
+}
+
 static VALUE rb_curl_multi_allocate(VALUE klass) {
 	rb_curl_multi *rb_cmh;
 	VALUE self;
@@ -266,5 +300,6 @@ void Init_multi(void) {
 	rb_define_method(rb_cMulti, "add_handle", rb_curl_multi_add_handle, 1);
 	rb_define_method(rb_cMulti, "remove_handle", rb_curl_multi_remove_handle, 1);
 	rb_define_method(rb_cMulti, "perform", rb_curl_multi_perform, 0);
+	rb_define_method(rb_cMulti, "info_read", rb_curl_multi_info_read, 0);
 	rb_define_method(rb_cMulti, "cleanup", rb_curl_multi_cleanup, 0);
 }

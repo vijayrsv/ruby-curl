@@ -22,6 +22,9 @@
 #define RB_DEFINE_M_MOPT_CONST(name, curl_mopt_name) \
 	rb_define_const(rb_mMOpt, name, LONG2NUM(curl_mopt_name))
 
+#define RB_DEFINE_M_MSG_CONST(name, curl_msg_name) \
+	rb_define_const(rb_mMsg, name, LONG2NUM(curl_msg_name))
+
 #define RB_DEFINE_M_INFO_CONST(name, curl_info_name) \
 	rb_define_const(rb_mInfo, name, LONG2NUM(curl_info_name))
 
