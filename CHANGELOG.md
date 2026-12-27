@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.0.0 (unreleased)
+## 3.0.0 (2026-12-27)
 
 Changes since 2.0.0. The classes, methods and arguments are the same; what a number of calls do in the cases below is not, which is why this is a major version.
 

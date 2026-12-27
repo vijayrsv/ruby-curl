@@ -15,7 +15,7 @@ Ruby 3.3 or higher
 Libcurl 7.28.0 or higher
 ```
 
-Building the gem needs a C compiler, the libcurl headers and `curl-config` (on Debian and Ubuntu: `build-essential`, `ruby-dev` and `libcurl4-openssl-dev`).
+Building the gem needs a C compiler, the libcurl headers and `curl-config` (on Debian and Ubuntu: `build-essential`, `ruby-dev` and `libcurl4-openssl-dev`; on macOS: the Command Line Tools, `xcode-select --install`).
 
 
 # Installation
@@ -29,6 +29,10 @@ Manual:
 ```
 gem install ruby-curl
 ```
+
+Version 3 changes what a number of calls do; [CHANGELOG.md](CHANGELOG.md) lists them for those coming from 2.0.0.
+
+The `curb` gem defines the same `Curl` module and is loaded under the same name, `curl`. With both gems in one application, `require 'ruby-curl'` ends up with curb's code, so an application can use one of the two, not both.
 
 
 
