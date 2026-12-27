@@ -2,12 +2,42 @@
 
 VALUE rb_mCurl;
 
-void Init_curl() {
-	VALUE rb_mOpt, rb_mMOpt, rb_mInfo, rb_mProxy, rb_mAuth, rb_mProto, rb_mError;
+int rb_curl_closing = 0;
+
+/*
+ * A handle with a transfer running may only be used by the thread that runs
+ * the transfer, which means from a callback, and only for calls that leave the
+ * transfer where it is. `thread` is that thread, or nil for an idle handle.
+ */
+void rb_curl_check_usable(VALUE thread, int disruptive) {
+	if (NIL_P(thread))
+		return;
+	if (thread != rb_thread_current())
+		rb_raise(rb_eThreadError, "handle is in use by another thread");
+	if (disruptive)
+		rb_raise(rb_eRuntimeError, "can't be called from a callback of the running transfer");
+}
+
+/*
+ * Passes on what rb_protect() caught in a callback, now that libcurl has
+ * returned and none of its frames are left on the stack.
+ */
+void rb_curl_reraise(int *state) {
+	int tag = *state;
+
+	if (tag) {
+		*state = 0;
+		rb_jump_tag(tag);
+	}
+}
+
+void Init_curl(void) {
+	VALUE rb_mOpt, rb_mMOpt, rb_mMsg, rb_mInfo, rb_mProxy, rb_mAuth, rb_mProto, rb_mError;
 
 	rb_mCurl = rb_define_module("Curl");
 	rb_mOpt = rb_define_module_under(rb_mCurl, "Opt");
 	rb_mMOpt = rb_define_module_under(rb_mCurl, "MOpt");
+	rb_mMsg = rb_define_module_under(rb_mCurl, "Msg");
 	rb_mInfo = rb_define_module_under(rb_mCurl, "Info");
 	rb_mProxy = rb_define_module_under(rb_mCurl, "Proxy");
 	rb_mAuth = rb_define_module_under(rb_mCurl, "Auth");
@@ -40,12 +70,16 @@ void Init_curl() {
 	RB_DEFINE_M_CURL_CONST("SSLVERSION_TLSv1_1", CURL_SSLVERSION_TLSv1_1);
 	RB_DEFINE_M_CURL_CONST("SSLVERSION_TLSv1_2", CURL_SSLVERSION_TLSv1_2);
 #endif
+#if LIBCURL_VERSION_NUM >= 0x073400 /* Available since 7.52.0 */
 	RB_DEFINE_M_CURL_CONST("SSLVERSION_TLSv1_3", CURL_SSLVERSION_TLSv1_3);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x073600 /* Available since 7.54.0 */
 	RB_DEFINE_M_CURL_CONST("SSLVERSION_MAX_DEFAULT", CURL_SSLVERSION_MAX_DEFAULT);
 	RB_DEFINE_M_CURL_CONST("SSLVERSION_MAX_TLSv1_0", CURL_SSLVERSION_MAX_TLSv1_0);
 	RB_DEFINE_M_CURL_CONST("SSLVERSION_MAX_TLSv1_1", CURL_SSLVERSION_MAX_TLSv1_1);
 	RB_DEFINE_M_CURL_CONST("SSLVERSION_MAX_TLSv1_2", CURL_SSLVERSION_MAX_TLSv1_2);
 	RB_DEFINE_M_CURL_CONST("SSLVERSION_MAX_TLSv1_3", CURL_SSLVERSION_MAX_TLSv1_3);
+#endif
 	RB_DEFINE_M_CURL_CONST("TIMECOND_IFMODSINCE", CURL_TIMECOND_IFMODSINCE);
 	RB_DEFINE_M_CURL_CONST("TIMECOND_IFUNMODSINCE", CURL_TIMECOND_IFUNMODSINCE);
 	RB_DEFINE_M_CURL_CONST("TIMECOND_LASTMOD", CURL_TIMECOND_LASTMOD);
@@ -138,6 +172,10 @@ void Init_curl() {
 #if LIBCURL_VERSION_NUM >= 0x071504 /* Available since 7.21.4 */
 	RB_DEFINE_M_OPT_CONST("TLSAUTH_PASSWORD", CURLOPT_TLSAUTH_PASSWORD);
 	RB_DEFINE_M_OPT_CONST("TLSAUTH_TYPE", CURLOPT_TLSAUTH_TYPE);
+	RB_DEFINE_M_OPT_CONST("TLSAUTH_USERNAME", CURLOPT_TLSAUTH_USERNAME);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x075700 /* Available since 7.87.0 */
+	RB_DEFINE_M_OPT_CONST("QUICK_EXIT", CURLOPT_QUICK_EXIT);
 #endif
 #if LIBCURL_VERSION_NUM >= 0x071600 /* Available since 7.22.0 */
 	RB_DEFINE_M_OPT_CONST("GSSAPI_DELEGATION", CURLOPT_GSSAPI_DELEGATION);
@@ -228,6 +266,9 @@ void Init_curl() {
 	/* Curl::MOpt constants */
 	RB_DEFINE_M_MOPT_CONST("MAXCONNECTS", CURLMOPT_MAXCONNECTS);
 	RB_DEFINE_M_MOPT_CONST("PIPELINING", CURLMOPT_PIPELINING);
+
+	/* Curl::Msg constants */
+	RB_DEFINE_M_MSG_CONST("DONE", CURLMSG_DONE);
 
 	/* Curl::Info constants */
 	RB_DEFINE_M_INFO_CONST("EFFECTIVE_URL", CURLINFO_EFFECTIVE_URL);
@@ -333,8 +374,10 @@ void Init_curl() {
 	RB_DEFINE_M_PROTO_CONST("RTSP", CURLPROTO_RTSP);
 	RB_DEFINE_M_PROTO_CONST("SCP", CURLPROTO_SCP);
 	RB_DEFINE_M_PROTO_CONST("SFTP", CURLPROTO_SFTP);
+#if LIBCURL_VERSION_NUM >= 0x072800 /* Available since 7.40.0 */
 	RB_DEFINE_M_PROTO_CONST("SMB", CURLPROTO_SMB);
 	RB_DEFINE_M_PROTO_CONST("SMBS", CURLPROTO_SMBS);
+#endif
 	RB_DEFINE_M_PROTO_CONST("SMTP", CURLPROTO_SMTP);
 	RB_DEFINE_M_PROTO_CONST("SMTPS", CURLPROTO_SMTPS);
 	RB_DEFINE_M_PROTO_CONST("TELNET", CURLPROTO_TELNET);
@@ -342,7 +385,9 @@ void Init_curl() {
 
 	/* Curl::Proxy constants */
 	RB_DEFINE_M_PROXY_CONST("HTTP", CURLPROXY_HTTP);
+#if LIBCURL_VERSION_NUM >= 0x073400 /* Available since 7.52.0 */
 	RB_DEFINE_M_PROXY_CONST("HTTPS", CURLPROXY_HTTPS);
+#endif
 	RB_DEFINE_M_PROXY_CONST("HTTP_1_0", CURLPROXY_HTTP_1_0);
 	RB_DEFINE_M_PROXY_CONST("SOCKS4", CURLPROXY_SOCKS4);
 	RB_DEFINE_M_PROXY_CONST("SOCKS4A", CURLPROXY_SOCKS4A);
@@ -359,7 +404,9 @@ void Init_curl() {
 	RB_DEFINE_M_ERROR_CONST("COULDNT_RESOLVE_HOST", CURLE_COULDNT_RESOLVE_HOST);
 	RB_DEFINE_M_ERROR_CONST("COULDNT_CONNECT", CURLE_COULDNT_CONNECT);
 	RB_DEFINE_M_ERROR_CONST("REMOTE_ACCESS_DENIED", CURLE_REMOTE_ACCESS_DENIED);
+#if LIBCURL_VERSION_NUM >= 0x072600 /* Available since 7.38.0 */
 	RB_DEFINE_M_ERROR_CONST("HTTP2", CURLE_HTTP2);
+#endif
 	RB_DEFINE_M_ERROR_CONST("HTTP_RETURNED_ERROR", CURLE_HTTP_RETURNED_ERROR);
 	RB_DEFINE_M_ERROR_CONST("WRITE_ERROR", CURLE_WRITE_ERROR);
 	RB_DEFINE_M_ERROR_CONST("UPLOAD_FAILED", CURLE_UPLOAD_FAILED);
@@ -395,7 +442,9 @@ void Init_curl() {
 	RB_DEFINE_M_ERROR_CONST("SSL_CRL_BADFILE", CURLE_SSL_CRL_BADFILE);
 	RB_DEFINE_M_ERROR_CONST("SSL_ISSUER_ERROR", CURLE_SSL_ISSUER_ERROR);
 	RB_DEFINE_M_ERROR_CONST("CHUNK_FAILED", CURLE_CHUNK_FAILED);
+#if LIBCURL_VERSION_NUM >= 0x073100 /* Available since 7.49.0 */
 	RB_DEFINE_M_ERROR_CONST("HTTP2_STREAM", CURLE_HTTP2_STREAM);
+#endif
 
 	Init_easy();
 	Init_multi();

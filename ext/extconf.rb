@@ -23,4 +23,7 @@ elsif !have_library('curl') or !have_header('curl/curl.h')
   EOM
 end
 
+# The gem's own CI builds this way, with the warnings Ruby itself is built with.
+$CFLAGS << " #{RbConfig::CONFIG['warnflags']} -Werror" if ENV['RUBY_CURL_WERROR']
+
 create_makefile('curl')
