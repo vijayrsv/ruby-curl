@@ -104,6 +104,19 @@ class TestEasy < Minitest::Test
     assert_equal OK, @easy.perform
   end
 
+  def test_setopt_takes_every_option_there_is_a_constant_for
+    easy = Curl::Easy.new
+    rejected = (Curl::Opt.constants - [:PRIVATE]).select do |name|
+      easy.setopt(Curl::Opt.const_get(name), 0)
+      false
+    rescue TypeError => e # a 0 is the wrong type for many of them, which is fine
+      e.message == 'Unsupported option.'
+    end
+    assert_empty rejected
+  ensure
+    easy.cleanup
+  end
+
   def test_an_exception_in_a_callback_comes_out_of_perform
     @easy.setopt(Curl::Opt::WRITEDATA, ->(_chunk) { raise ArgumentError, 'boom' })
     error = assert_raises(ArgumentError) { @easy.perform }
